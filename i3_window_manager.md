@@ -170,5 +170,3 @@ client.unfocused        #313244 #181825 #7f849c #313244 #313244
 client.urgent           #f38ba8 #1e1e2e #cdd6f4 #f38ba8 #f38ba8
 
 ```
-
-Drop in the specific tools, theme, wallpaper path, or configs you actually set up and I'll update the full `.md` cheatsheet with them.
