@@ -534,13 +534,13 @@ But the observed EFI partition was:
 It had a FAT filesystem and UUID:
 
 ```text
-2B95-52A7
+[EFI-FILESYSTEM-UUID]
 ```
 
 The active Gentoo EFI boot entry referenced:
 
 ```text
-PARTUUID=7da6b8fd-be94-4e3c-b938-aac986395945
+PARTUUID=[EFI-PARTUUID]
 ```
 
 ### Verify the EFI partition before changing anything
@@ -673,3 +673,398 @@ A clean dependency resolution is not automatically proof that every package in t
 7. Prefer targeted diagnostics and dry runs over broad configuration changes.
 
 **The most important successful finding:** the Perl 5.44 migration resolves when Portage is allowed to construct the full dependency graph for the installed virtual Perl packages. The reduced transaction created a slot conflict and was not a valid workaround.
+
+
+---
+
+## 12. Addendum: dependency-cycle and package-graph debugging (December 2026)
+
+This section supplements the earlier troubleshooting notes. It records additional diagnostics from the later `@world` investigations. Earlier sections are retained unchanged; where an earlier status is now stale, use the newest verified result and command output.
+
+### A. Distinguish a real circular dependency from ordinary slot conflicts
+
+A resolver can report a cycle even when an individual package target resolves successfully. Test the package independently, then compare it with the complete world graph.
+
+Useful dry-run commands:
+
+```bash
+# Inspect one target and its complete dependency graph.
+emerge -pvt --tree --complete-graph=y --backtrack=30 \
+  www-client/firefox
+
+# Compare multiple targets independently.
+for p in www-client/firefox gui-terms/alacritty; do
+    echo "===== $p ====="
+    emerge -pvt --tree --complete-graph=y --backtrack=30 "$p"
+done
+
+# Inspect the complete world transaction.
+emerge -pvt --tree --complete-graph=y --backtrack=30 @world
+```
+
+Interpretation:
+
+- A package resolving by itself does not prove that `@world` resolves.
+- A cycle that appears only in the complete world graph may be introduced by another world package or by interactions among build-time dependencies.
+- `--backtrack=30` helps Portage explore alternatives; it does not repair a genuine dependency cycle.
+- Keep the full resolver output. Identify the exact package atoms, slots, USE requirements, and dependency class in the cycle before changing configuration.
+
+Do not use `--nodeps` to bypass a cycle. Do not assume a package is responsible merely because it appears near the end of the resolver output.
+
+### B. Rust 1.99.1 bootstrap investigation
+
+The later world-update investigation identified a Rust bootstrap cycle involving:
+
+```text
+dev-lang/rust-1.99.1
+dev-lang/rust-bin-1.99.1
+LLVM_SLOT=23
+system-llvm
+```
+
+The installed binary compiler record showed:
+
+```text
+/var/db/pkg/dev-lang/rust-bin-1.99.1
+SLOT=1.99.1
+USE=... clippy ... rustfmt ... llvm_slot_23 ...
+```
+
+The source ebuild's build-time alternatives included the matching binary compiler or source compiler:
+
+```text
+dev-lang/rust-bin:1.99.1
+dev-lang/rust:1.99.1
+```
+
+A targeted binary-bootstrap override was tested using:
+
+`/etc/portage/package.env/rust`
+
+```text
+=dev-lang/rust-1.99.1 rust-binary-bootstrap.conf
+```
+
+The referenced environment file contained:
+
+```bash
+ERUST_TYPE_OVERRIDE=binary
+```
+
+This made the targeted Rust 1.99.1 package preview resolve without the self-cycle. However, the captured `@world` preview still showed a `dev-lang/rust-1.99.1` build-time self-cycle. Temporary tests of `dev-lang/rust -clippy`, `-rustfmt`, and `-system-llvm` did not eliminate that world-graph cycle.
+
+**Debugging lesson:** a successful targeted bootstrap is not proof that the full world graph is fixed. Verify the complete `@world` graph after any bootstrap override. Treat the binary override as a targeted bootstrap mechanism, not as a general solution to unrelated world dependency cycles.
+
+The later final resolution of the circular-dependency work should be recorded here only with the exact final package settings and successful dry-run evidence; the earlier experiments above are not themselves proof of the final fix.
+
+### C. Qt 6.11 → 6.12 and KDE dependency investigation
+
+The later resolver output showed Qt Base moving from the installed 6.11 series to the 6.12 series, alongside KDE Frameworks upgrades. Affected package families included:
+
+```text
+dev-qt/qtbase
+dev-qt/qtdeclarative
+dev-qt/qt5compat
+dev-qt/qtwayland
+kde-frameworks/kiconthemes
+kde-frameworks/kirigami
+kde-frameworks/kwindowsystem
+kde-frameworks/kdbusaddons
+```
+
+Inspect the effective USE flags and all overrides before accepting an autounmask suggestion:
+
+```bash
+emerge -pv dev-qt/qtbase
+portageq envvar USE
+
+grep -RnsE 'qtbase|qtdeclarative|qt5compat|qtwayland|wayland' \
+  /etc/portage/package.use \
+  /etc/portage/package.use.mask \
+  /etc/portage/package.use.force \
+  /etc/portage/package.env
+```
+
+A `--nodeps` candidate inspection can help reveal effective candidate USE flags, but it is not a valid merge plan:
+
+```bash
+emerge -pv --nodeps =dev-qt/qtbase-6.12.1-r2
+```
+
+In the captured investigation, Wayland was enabled in the candidate's effective USE flags. Therefore, do not accept a suggestion to disable Qt Wayland without identifying the actual conflicting atom and dependency requirement. Resolve Qt and its dependent KDE packages as a coordinated graph rather than forcing one Qt package in isolation.
+
+### D. libclc 22/23 and Mesa
+
+The investigated conflict was an explicit major-version requirement:
+
+```text
+Mesa compiler dependency: =llvm-runtimes/libclc-22*
+Candidate:                llvm-runtimes/libclc-23.1.6
+```
+
+Inspect both sides together:
+
+```bash
+emerge -pv llvm-runtimes/libclc dev-util/mesa_clc
+```
+
+The observed resolution retained libclc 22.1.8 with Mesa compiler 26.2.7. Do not force libclc 23 while the selected Mesa compiler still requires the 22 series. The dependency must be resolved by upgrading compatible consumers together, not by overriding the version constraint.
+
+### E. Rust, Qt, and LLVM: temporary USE-flag discipline
+
+When testing temporary USE changes, apply them only to the relevant package and only to a dry run first. For example:
+
+```bash
+USE="-clippy -rustfmt -system-llvm" \
+  emerge -pvt --tree --complete-graph=y --backtrack=30 \
+  =dev-lang/rust-1.99.1
+```
+
+This is an example of a diagnostic test, not a universally correct configuration. Compare the resulting graph with the unmodified preview. If the conflict remains, do not persist the flags. A flag that removes one build-time edge can also disable functionality or change the compiler/toolchain used by dependent packages.
+
+Record each experiment with:
+- The exact atom and version.
+- The temporary USE flags.
+- Whether the target alone resolves.
+- Whether `@world` resolves.
+- Whether the proposed change is temporary or persisted.
+
+---
+
+## 13. Addendum: SELinux reverse-dependency warning investigation (December 2026)
+
+### A. Confirmed behavior
+
+The installed policy packages were queried with the same reverse-dependency command used by the SELinux policy eclass:
+
+```bash
+qdepends -CiqqrF '%[CATEGORY]%[PN]%[SLOT]' -Q \
+  sec-policy/selinux-unconfined
+```
+
+This returned exit status `1` and no output. The equivalent `equery` query succeeded:
+
+```bash
+equery -Cq depends sec-policy/selinux-unconfined
+```
+
+It returned:
+
+```text
+sec-policy/selinux-base-policy-2.20260922_p1
+```
+
+The installed package metadata was then inspected:
+
+```bash
+for f in DEPEND RDEPEND PDEPEND BDEPEND; do
+    echo "--- $f ---"
+    grep -n 'selinux-unconfined' \
+      "/var/db/pkg/sec-policy/selinux-base-policy-2.20260922_p1/$f"
+done
+```
+
+The reference appeared only in `PDEPEND`:
+
+```text
+PDEPEND:
+sec-policy/selinux-unconfined
+```
+
+The installed `selinux-unconfined` package itself had `selinux-base-policy` in both `DEPEND` and `RDEPEND`. These are separate directions of dependency and must not be confused.
+
+### B. Why the eclass warns
+
+The installed eclass uses:
+
+```bash
+qdepends -CiqqrF '%[CATEGORY]%[PN]%[SLOT]' -Q \
+  "${CATEGORY}/${PN}"
+```
+
+The `-r` option restricts the reverse-dependency query to runtime dependencies. For `selinux-unconfined`, the reverse reference from `selinux-base-policy` is in `PDEPEND`, so this particular query finds no RDEPEND match and `qdepends` returns `1`.
+
+The eclass then interprets any nonzero status as a failed reverse-dependency calculation and prints:
+
+```text
+Failed to calculate reverse dependencies for policy: qdepends returned 1.
+Skipping package file relabelling...
+```
+
+This explains the reproducible warning for `selinux-unconfined`. It does not prove that all warnings from the original update had the same cause.
+
+### C. Verify the other policy queries
+
+A broader check found that the tested installed policy packages succeeded except `selinux-unconfined`:
+
+```bash
+for p in $(qlist -I sec-policy/selinux-); do
+    qdepends -CiqqrF '%[CATEGORY]%[PN]%[SLOT]' -Q "$p" \
+      >/dev/null 2>&1
+    status=$?
+
+    if [ "$status" -ne 0 ]; then
+        printf 'FAIL (%s): %s\n' "$status" "$p"
+    fi
+done
+```
+
+The only reported failure was:
+
+```text
+FAIL (1): sec-policy/selinux-unconfined
+```
+
+For comparison, unrestricted `qdepends` found the post-dependency relationship:
+
+```bash
+qdepends -Ci -Q sec-policy/selinux-unconfined
+```
+
+Output included:
+
+```text
+sec-policy/selinux-base-policy-2.20260922_p1
+```
+
+### D. Other integrity checks
+
+The installed `portage-utils` package passed its recorded-file integrity check:
+
+```bash
+qcheck app-portage/portage-utils
+```
+
+Result:
+
+```text
+46 out of 46 files are good
+```
+
+The relabel helper was present:
+
+```bash
+file /usr/sbin/rlpkg
+```
+
+Result:
+
+```text
+/usr/sbin/rlpkg: symbolic link to ../lib/python-exec/python-exec2
+```
+
+SELinux was enabled with the MCS policy loaded and permissive mode configured. The inspected SSH context also matched the expected context:
+
+```bash
+ls -Zd /etc/ssh
+matchpathcon /etc/ssh/sshd_config
+```
+
+Observed directory context:
+
+```text
+unconfined_u:object_r:etc_t:s0
+```
+
+Expected `sshd_config` context:
+
+```text
+system_u:object_r:etc_t:s0
+```
+
+### E. Fix and safety conclusion
+
+This is an eclass query/empty-result handling issue for the identified PDEPEND-only reverse reference. The warning says package-file relabeling was skipped; it is not, by itself, evidence that the SELinux policy database or installed package files are corrupt.
+
+Do not:
+- Reinstall `portage-utils` solely because of this warning.
+- Reinstall `selinux-unconfined` or `selinux-base-policy` without separate evidence of damage.
+- Switch SELinux to enforcing mode as a warning workaround.
+- Run a whole-filesystem relabel as a response to this query result.
+- Edit the repository eclass in place as a permanent fix; repository synchronization can overwrite local edits.
+
+A proper upstream eclass correction should distinguish a successful query with no matching RDEPEND reverse dependencies from a genuine query execution failure, and should account for the intended dependency classes when deciding which packages need relabeling.
+
+---
+
+## 14. Addendum: interpreting update warnings and post-update maintenance
+
+### A. Kernel sources versus the running kernel
+
+An update that installs a newer `sys-kernel/gentoo-sources` package does not automatically compile, install, or boot that kernel. A running kernel version older than the installed source package is not, by itself, proof of a failed update.
+
+Check separately:
+
+```bash
+uname -r
+eselect kernel show
+readlink -f /usr/src/linux
+ls -lh /boot
+```
+
+Only after confirming the selected source tree, kernel configuration, boot partition, and initramfs workflow should a new kernel be built and installed.
+
+### B. Kernel compiler-version warning
+
+The earlier update reported that the running kernel had been built with GCC 14 while the current system compiler was GCC 15. This is relevant when building external kernel modules against that kernel, but it does not mean the running kernel must immediately be rebuilt. Verify the compiler recorded for the kernel and the toolchain used for the module build before taking action.
+
+### C. NVIDIA compatibility warning
+
+The update also warned that the selected NVIDIA driver version was known not to work with a GPU detected on that machine. Do not infer the correct driver branch from GPUs in other computers. Identify the GPU in the actual Gentoo host first:
+
+```bash
+lspci -nnk | grep -A4 -Ei 'VGA|3D|Display'
+nvidia-smi
+qlist -Iv x11-drivers/nvidia-drivers
+```
+
+Choose a driver branch only after matching the detected GPU architecture to the supported driver branch. Do not blindly downgrade or mask a driver based on a warning from another machine.
+
+### D. GRUB update messages
+
+A package message recommending `grub-install` and `grub-mkconfig` is not sufficient information to safely run `grub-install`. First identify BIOS versus UEFI boot, the actual EFI System Partition, its mount point, and the existing boot entry. Use the checks in Section 8. Never guess the target disk or EFI directory.
+
+### E. Review configuration changes and depclean separately
+
+For pending configuration updates:
+
+```bash
+dispatch-conf
+```
+
+Review each file rather than accepting every replacement automatically.
+
+For dependency cleanup, preview first:
+
+```bash
+emerge -pv --depclean
+```
+
+Review the complete removal list and reverse dependencies before executing `emerge --depclean`. Do not combine cleanup with an unresolved kernel, bootloader, or dependency-cycle repair.
+
+### F. General warning triage
+
+Classify update messages before acting:
+
+1. **Boot or hardware compatibility:** kernel, initramfs, bootloader, GPU driver.
+2. **Package-manager correctness:** dependency cycles, ABI/subslot conflicts, failed builds, broken package metadata.
+3. **Security-policy operation:** SELinux policy loading, labeling, and enforcement.
+4. **Configuration maintenance:** `dispatch-conf`, deprecated USE flags, service restarts.
+5. **Informational notices:** optional features, package recommendations, and nonfatal notices.
+
+A warning that a post-install relabel was skipped is not equivalent to a failed policy load. A newer kernel source package is not equivalent to a booted kernel. A successful package-specific dry run is not equivalent to a successful `@world` transaction.
+
+---
+
+## 15. Additional lessons from the later investigations
+
+1. Compare dependency classes explicitly: `DEPEND`, `RDEPEND`, `PDEPEND`, and `BDEPEND` are not interchangeable.
+2. A reverse-dependency query can return status `1` because there are no matches in the queried dependency class; inspect the command's filtering options before calling the package database corrupt.
+3. Compare `qdepends` and `equery` only after checking whether they query the same dependency classes and installed/tree scope.
+4. Test a suspected cycle with both a targeted package preview and a complete `@world` preview.
+5. A successful targeted Rust bootstrap does not establish that the complete world graph is cycle-free.
+6. Keep explicit version constraints intact when diagnosing LLVM/Mesa/libclc conflicts.
+7. Do not accept autounmask suggestions that disable Wayland or other important features until the complete dependency graph explains why.
+8. Keep temporary USE experiments separate from persistent `/etc/portage` configuration.
+9. Use package integrity checks to test a suspected damaged installation before reinstalling it.
+10. Do not perform broad SELinux relabeling, kernel replacement, or bootloader installation as a response to an unrelated resolver warning.
